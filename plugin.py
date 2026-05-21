@@ -167,8 +167,8 @@ def compute_channel_id(name: str, key: str) -> str:
     return hash16.hex().upper()
 
 
-async def send_channel_message_with_timestamp(mc, channel_index, message):
-    """Send a message to a MeshCore channel slot with a timestamp prefix.
+async def send_channel_message(mc, channel_index, message):
+    """Send a message to a MeshCore channel slot.
 
     Args:
         mc: MeshCore connection instance.
@@ -179,10 +179,7 @@ async def send_channel_message_with_timestamp(mc, channel_index, message):
         Result of mc.commands.send_chan_msg().
     """
     message = sanitize_text(message)
-    timestamp_ms = int(time.time() * 1000)
-    prefix = f"[{timestamp_ms:x}] "
-    outgoing_with_ts = prefix + message
-    return await mc.commands.send_chan_msg(channel_index, outgoing_with_ts)
+    return await mc.commands.send_chan_msg(channel_index, message)
 
 
 def sanitize_text(text: str) -> str:
@@ -1353,7 +1350,7 @@ class Plugin(BasePlugin):
                 display_name,
                 outgoing[:80],
             )
-            result = await send_channel_message_with_timestamp(
+            result = await send_channel_message(
                 mc, channel_index, outgoing
             )
         except Exception as exc:
