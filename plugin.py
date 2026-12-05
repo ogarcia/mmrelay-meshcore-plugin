@@ -289,6 +289,9 @@ class Plugin(BasePlugin):
     _MATRIX_CLIENT_TIMEOUT = 120
     _MAX_SENDER_NAME_LEN = 30
 
+    # Regex to extract pubkey from "[DM] Name(abcd1234): " DM prefix.
+    _DM_PUBKEY_RE = re.compile(r"\(([0-9a-fA-F]{6,64})\):\s")
+
     # ── Init ──────────────────────────────────────────────────────────────────
 
     def __init__(self) -> None:
@@ -312,6 +315,9 @@ class Plugin(BasePlugin):
         self._cached_mappings: list[dict] | None = None
         self._bot_user_id: str | None = None
         self._bot_start_time: int | None = None
+        # Pubkey prefix (hex) of the last contact who sent us a DM. Used as
+        # fallback target for DM-room messages when there is no reply.
+        self._last_dm_pubkey: str | None = None
 
     # ── DB helpers ────────────────────────────────────────────────────────────
 
@@ -1093,6 +1099,9 @@ class Plugin(BasePlugin):
             return
 
         sender_name = self._lookup_name_by_prefix(pubkey_prefix) or None
+        # Track the last DM sender as fallback target for Matrix→MeshCore DMs.
+        if pubkey_prefix:
+            self._last_dm_pubkey = pubkey_prefix.lower()
         prefix = self._fmt_dm_prefix(sender_name, pubkey_prefix[:8])
         full_msg = prefix + text
 
@@ -1191,6 +1200,12 @@ class Plugin(BasePlugin):
             self.logger.debug(
                 "Ignored backlog message (before bot start) in room %s", room.room_id
             )
+            return
+
+        # Messages in the DM room are sent as MeshCore DMs and must never
+        # fall through to a channel, even if the room is also in channel_mappings.
+        if self._dm_room() and room.room_id == self._dm_room():
+            await self._relay_matrix_dm(room, event)
             return
 
         channel_info = self._get_channel_info_for_room(room.room_id)
@@ -1413,6 +1428,131 @@ class Plugin(BasePlugin):
         channel_info = self._get_channel_info_for_room(room.room_id)
         is_dm_room = room.room_id == self._dm_room()
         return channel_info is not None or is_dm_room
+
+    # ── Matrix DM room → MeshCore direct message ────────────────────────────
+
+    @staticmethod
+    def _strip_reply_fallback(body: str) -> str:
+        """Remove leading '> quoted' reply-fallback lines Matrix clients add."""
+        lines = (body or "").split("\n")
+        i = 0
+        while i < len(lines) and lines[i].startswith(">"):
+            i += 1
+        if i == 0:
+            return body or ""
+        while i < len(lines) and not lines[i].strip():
+            i += 1
+        return "\n".join(lines[i:])
+
+    async def _fetch_reply_original_body(self, room_id: str, event: Any) -> str | None:
+        """Return the body of the event that *event* replies to, if any."""
+        try:
+            relates_to = event.source.get("content", {}).get("m.relates_to", {})
+            reply_to_id = relates_to.get("m.in_reply_to", {}).get("event_id")
+        except Exception:
+            return None
+        if not reply_to_id:
+            return None
+        try:
+            from mmrelay.matrix_utils import matrix_client as _client
+            from nio import RoomGetEventResponse as _Resp
+
+            if _client is None:
+                return None
+            resp = await _client.room_get_event(room_id, reply_to_id)
+            if not isinstance(resp, _Resp):
+                return None
+            return getattr(resp.event, "body", "") or ""
+        except Exception as exc:
+            self.logger.debug("Could not fetch reply target event: %s", exc)
+            return None
+
+    def _contact_for_prefix(self, mc, prefix: str) -> dict | None:
+        """Find exactly one known MeshCore contact whose pubkey starts with prefix."""
+        prefix = (prefix or "").lower()
+        if not prefix:
+            return None
+        contacts = getattr(mc, "contacts", None) or {}
+        matches = [
+            c
+            for c in contacts.values()
+            if isinstance(c, dict)
+            and str(c.get("public_key", "")).lower().startswith(prefix)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            self.logger.warning(
+                "DM target prefix %s matches %d contacts; not sending.",
+                prefix,
+                len(matches),
+            )
+        return None
+
+    async def _relay_matrix_dm(self, room: Any, event: Any) -> None:
+        """Send a message typed in the DM room to a MeshCore contact as a DM.
+
+        Target: the contact in the message being replied to ("[DM] Name(pubkey): ..."),
+        else the last contact who DMed us (set dm_reply_to_last_sender: false to disable).
+        Never sends to a channel.
+        """
+        mc = self._mc
+        if mc is None or not mc.is_connected:
+            self.logger.warning("MeshCore not connected; DM from Matrix dropped.")
+            return
+
+        target = None
+        how = ""
+        original = await self._fetch_reply_original_body(room.room_id, event)
+        if original:
+            m = self._DM_PUBKEY_RE.search(original)
+            if m:
+                target = m.group(1).lower()
+                how = "reply"
+        if not target and self.config.get("dm_reply_to_last_sender", True):
+            target = self._last_dm_pubkey
+            how = "last DM sender"
+        if not target:
+            self.logger.warning(
+                "DM room message not sent: reply to a '[DM] Name(pubkey): ...' message "
+                "(no recent DM sender known)."
+            )
+            return
+
+        text = sanitize_text(self._strip_reply_fallback(event.body or ""))
+        if not text.strip():
+            return
+
+        contact = self._contact_for_prefix(mc, target)
+        if contact is None:
+            try:
+                await mc.ensure_contacts(follow=True)
+            except Exception as exc:
+                self.logger.debug("ensure_contacts before DM failed: %s", exc)
+            contact = self._contact_for_prefix(mc, target)
+        if contact is None:
+            self.logger.warning(
+                "DM not sent: no unique MeshCore contact for key prefix %s.", target
+            )
+            return
+
+        try:
+            result = await mc.commands.send_msg(contact, text)
+        except Exception as exc:
+            self.logger.error("Failed to send MeshCore DM to %s: %s", target, exc)
+            return
+        if result is not None and getattr(result, "type", None) == EventType.ERROR:
+            self.logger.error(
+                "MeshCore rejected DM to %s: %s", target, getattr(result, "payload", None)
+            )
+            return
+        self.logger.info(
+            "Matrix->MeshCore [DM] to %s (%s, chosen by %s): %s",
+            contact.get("adv_name") or target[:8],
+            target[:8],
+            how,
+            text[:77] + ("…" if len(text) > 80 else ""),
+        )
 
     # ── Utility ───────────────────────────────────────────────────────────────
 

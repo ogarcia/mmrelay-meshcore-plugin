@@ -80,8 +80,12 @@ community-plugins:
          meshcore_channel_key: "F32E1D081E0FE4C4849BE4324BE2CBD9"
          meshcore_channel_index: 5   # <=== Slot index assigned on your MeshCore node
 
-    # ── Optional: Matrix room for incoming MeshCore direct messages ─────────
-    # This room is receive-only; messages sent in it are not forwarded.
+    # ── Optional: Matrix room for MeshCore direct messages ───────────────────
+    # Messages from MeshCore DMs are relayed to this room. Messages sent in
+    # this room are relayed back to MeshCore as DMs:
+    #   - Reply to a "[DM] Name(pubkey): ..." message to send to that contact.
+    #   - A plain message goes to the last contact who DM'd you (configurable).
+    #   - Set dm_reply_to_last_sender: false to require replies only.
     #direct_message_room: "!dmroomid:example.matrix.org"
 ```
 
